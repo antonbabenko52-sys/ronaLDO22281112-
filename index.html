@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Бот-помощник</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d2b3a">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<style>
+  :root { --bg:#f2efe8; --panel:#ffffff; --ink:#1d2b3a; --me:#1d2b3a; --meInk:#fff; --bot:#e3e9ee; --line:#c9d1d8; --ok:#2f7d5b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#10171e; --panel:#18222c; --ink:#e8edf1; --me:#4b86b4; --meInk:#fff; --bot:#223140; --line:#2c3b4a; }
+  }
+  * { box-sizing:border-box; }
+  html,body { height:100%; margin:0; }
+  body { font:16px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--ink); display:flex; flex-direction:column;
+         padding-top:env(safe-area-inset-top); padding-bottom:env(safe-area-inset-bottom); }
+  header { padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
+  header b { font-size:18px; }
+  #status { font-size:13px; opacity:.8; margin-top:2px; }
+  .hrow { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  select { font:inherit; font-size:13px; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:4px; max-width:46%; }
+  #bar { height:4px; background:var(--line); display:none; }
+  #bar i { display:block; height:100%; width:0; background:var(--ok); }
+  #chat { flex:1; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .m { max-width:88%; padding:10px 13px; border-radius:14px; white-space:pre-wrap; word-wrap:break-word; }
+  .me { align-self:flex-end; background:var(--me); color:var(--meInk); }
+  .bot { align-self:flex-start; background:var(--bot); }
+  .src { font-size:12px; opacity:.7; margin-top:6px; }
+  form { display:flex; gap:8px; padding:10px; background:var(--panel); border-top:1px solid var(--line); }
+  textarea { flex:1; resize:none; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:12px; padding:10px; max-height:120px; }
+  button { font:inherit; border:0; border-radius:12px; padding:0 18px; background:var(--me); color:var(--meInk); }
+  button:disabled { opacity:.45; }
+  :focus-visible { outline:3px solid #e0a030; outline-offset:2px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="hrow"><b>Бот-помощник</b>
+    <select id="model" aria-label="Модель">
+      <option value="Qwen2.5-0.5B-Instruct-q4f16_1-MLC">Qwen 0.5B (для слабых телефонов)</option>
+      <option value="Llama-3.2-1B-Instruct-q4f16_1-MLC">Llama 1B (лёгкая)</option>
+      <option value="Qwen2.5-1.5B-Instruct-q4f16_1-MLC">Qwen 1.5B (средняя)</option>
+      <option value="Qwen2.5-3B-Instruct-q4f16_1-MLC">Qwen 3B (умнее)</option>
+      <option value="Llama-3.2-3B-Instruct-q4f16_1-MLC">Llama 3B (умнее)</option>
+    </select>
+  </div>
+  <div id="status">Загрузка…</div>
+</header>
+<div id="bar"><i></i></div>
+<div id="chat" aria-live="polite"></div>
+<form id="f">
+  <textarea id="q" rows="1" placeholder="Задай вопрос" disabled></textarea>
+  <button id="send" disabled>Отправить</button>
+</form>
+
+<script type="module">
+import * as webllm from "https://esm.run/@mlc-ai/web-llm@0.2.79";
+
+const $ = s => document.querySelector(s);
+const chat = $("#chat"), status = $("#status"), q = $("#q"), send = $("#send"), bar = $("#bar"), sel = $("#model");
+const MOBILE = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+const DEFAULT = MOBILE ? "Qwen2.5-0.5B-Instruct-q4f16_1-MLC" : "Qwen2.5-1.5B-Instruct-q4f16_1-MLC";
+let MODEL = DEFAULT;
+try { MODEL = localStorage.getItem("model") || DEFAULT; } catch {}
+if (![...sel.options].some(o => o.value === MODEL)) MODEL = DEFAULT;
+sel.value = MODEL;
+sel.onchange = () => { try { localStorage.setItem("model", sel.value); } catch {} location.reload(); };
+
+const SYSTEM = "Ты точный помощник. Всегда отвечай по-русски, кратко и по делу. Никогда не выдумывай факты. Если тебе дана справка из Википедии, отвечай только по ней. Если ответа в справке нет, честно скажи, что не знаешь.";
+let history = [];
+
+function add(text, cls) {
+  const d = document.createElement("div");
+  d.className = "m " + cls; d.textContent = text;
+  chat.appendChild(d); chat.scrollTop = chat.scrollHeight; return d;
+}
+
+// Поиск в русской Википедии: бесплатно, без ключа. Если интернета нет, вернёт null.
+async function wiki(query) {
+  try {
+    const url = "https://ru.wikipedia.org/w/api.php?action=query&format=json&origin=*" +
+      "&generator=search&gsrlimit="+(MOBILE?1:2)+"&gsrsearch=" + encodeURIComponent(query) +
+      "&prop=extracts&exintro=1&explaintext=1&exlimit="+(MOBILE?1:2);
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 6000);
+    const res = await fetch(url, { signal: ctl.signal });
+    const data = await res.json();
+    const pages = Object.values(data.query?.pages || {}).sort((a, b) => a.index - b.index);
+    const found = pages.filter(p => p.extract).map(p => ({ title: p.title, text: p.extract.slice(0, MOBILE ? 700 : 1500) }));
+    return found.length ? found : null;
+  } catch { return null; }
+}
+
+if (!("gpu" in navigator)) {
+  status.textContent = "Этот браузер не поддерживает WebGPU. Открой в свежем Chrome.";
+} else {
+  try {
+    const engine = await webllm.CreateMLCEngine(MODEL, {
+      initProgressCallback: p => {
+        bar.style.display = "block";
+        bar.firstElementChild.style.width = Math.round(p.progress * 100) + "%";
+        status.textContent = p.text;
+      }
+    });
+    bar.style.display = "none";
+    status.textContent = "Готов. Отвечает по Википедии, а без интернета по своей памяти.";
+    q.disabled = send.disabled = false; q.focus();
+
+    $("#f").addEventListener("submit", async e => {
+      e.preventDefault();
+      const text = q.value.trim(); if (!text) return;
+      q.value = ""; q.disabled = send.disabled = true;
+      add(text, "me");
+      const out = add("Ищу в Википедии…", "bot");
+
+      const sources = await wiki(text);
+      let userMsg = text;
+      if (sources) {
+        const ctx = sources.map(s => "[" + s.title + "]\n" + s.text).join("\n\n");
+        userMsg = "Справка из Википедии:\n" + ctx + "\n\nВопрос: " + text + "\nОтветь по-русски, используя только справку.";
+      } else {
+        userMsg = text + "\n(Справки нет. Если не уверен в ответе, так и скажи.)";
+      }
+
+      let acc = "";
+      try {
+        out.textContent = "…";
+        const stream = await engine.chat.completions.create({
+          messages: [{ role:"system", content:SYSTEM }, ...history.slice(MOBILE ? -2 : -6), { role:"user", content:userMsg }],
+          stream: true, max_tokens: MOBILE ? 200 : 400, temperature: 0.2
+        });
+        for await (const part of stream) {
+          acc += part.choices[0]?.delta?.content || "";
+          out.textContent = acc; chat.scrollTop = chat.scrollHeight;
+        }
+        history.push({ role:"user", content:text }, { role:"assistant", content:acc });
+        if (sources) {
+          const s = document.createElement("div"); s.className = "src";
+          s.textContent = "Источник: Википедия — " + sources.map(x => x.title).join(", ");
+          out.appendChild(s);
+        }
+      } catch (err) { out.textContent = "Ошибка: " + err.message; }
+      q.disabled = send.disabled = false; q.focus();
+    });
+  } catch (err) {
+    status.textContent = "Не удалось загрузить модель: " + err.message;
+  }
+}
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
